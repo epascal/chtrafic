@@ -1,0 +1,66 @@
+version: "3.9"
+
+# Stack trafic : PostgreSQL + PostGIS + TimescaleDB.
+# Segments routiers (dimension spatiale) + historique des vitesses TomTom
+# (hypertable, dédup "changement seulement" côté ingestion).
+#
+# Déploiement :
+#   docker secret create traffic_pg_password <(openssl rand -base64 24)
+#   docker stack deploy -c docker-compose.yml traffic-db
+# Init : les scripts /docker-entrypoint-initdb.d tournent au 1er boot
+# uniquement (PGDATA vide) — recréer le volume pour rejouer l'init.
+
+services:
+  timescaledb:
+    image: timescale/timescaledb-ha:pg17
+    environment:
+      POSTGRES_DB: traffic
+      POSTGRES_USER: traffic_admin
+      POSTGRES_PASSWORD_FILE: /run/secrets/traffic_pg_password
+    ports:
+      - target: 5432
+        published: 5432
+        protocol: tcp
+        mode: ingress
+    configs:
+      - source: traffic_db_init
+        target: /docker-entrypoint-initdb.d/00-init.sql
+        mode: 0444
+    secrets:
+      - source: traffic_pg_password
+        target: traffic_pg_password
+    volumes:
+      # Chemin attendu par l'image timescaledb-ha (user postgres non-root)
+      - timescale-data:/home/postgres/pgdata
+    networks:
+      - traffic
+    deploy:
+      replicas: 1
+      placement:
+        # Les volumes nommés sont locaux au nœud : épingler le service
+        # pour ne jamais repartir sur un PGDATA vide ailleurs.
+        constraints:
+          - node.role == manager
+      restart_policy:
+        condition: on-failure
+      resources:
+        reservations:
+          memory: 1G
+        limits:
+          memory: 4G
+
+configs:
+  traffic_db_init:
+    file: ./init.sql
+
+secrets:
+  traffic_pg_password:
+    external: true
+
+networks:
+  traffic:
+    driver: overlay
+    attachable: true # autres services swarm (ingestion, API) s'y attachent
+
+volumes:
+  timescale-data:
